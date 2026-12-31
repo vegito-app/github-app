@@ -5,10 +5,10 @@ pilot use the same binary and the service subcommand. No HTTP listener
 or cache proxy. No Vault KV requests in this mode. See vault-infra
 GITHUB_TRANSIT.md for the authorized import, delivery and rollback steps.
 
-Supply VAULT_ADDR (trusted HTTPS origin), GITHUB_APP_ID and
+Supply GITHUB_APP_ID and
 GITHUB_INSTALLATION_ID (public decimal identifiers) via trusted configuration.
-Use distinct private tmpfs directories per issuer, mode 0700, files 0600,
-one writer per lease directory. The issuer sees a private vault_token file in INPUT. Consumers receive OUTPUT read-only. Do not mount legacy credentials.
+Use a private tmpfs OUTPUT (0700), one writer, consumer mount read-only.
+INPUT is the dedicated Vault Proxy Unix socket directory, mounted read-only.
 
     github-app service metrics-collector "$INPUT" "$OUTPUT" "$APPROVED_REPO"
     github-app service ai-nestor "$INPUT" "$OUTPUT" production-lab
@@ -28,34 +28,30 @@ normally about one hour. The Vault policy cannot validate JWT claims.
 
 ## Service mode
 
-Deliver the new github-service-<profile> token to INPUT/vault_token (0600)
-by same-directory atomic rename. Mount the directory read-only. Never pass a
-token in environment variables or arguments. The trusted external receiver
-unwraps a 60s response and exchanges a 600s single-use SecretID once. See
-vault-infra GITHUB_TRANSIT.md. No administrator or issuance rights here.
+Use Vault Proxy 2.2.1 with AppRole Auto-Auth, force mode and no sink.
+The service opens INPUT/vault.sock directly. No VAULT_ADDR or VAULT_TOKEN,
+no fallback login. Keep each socket and proxy isolated per identity. See
+Metrics TRANSIT.md for bootstrap and Vault configuration. GitHub HTTPS uses
+a separate transport. Never give the socket to the consumer.
 
-Every five seconds the loop compares wall time and file generation. Each
-Vault operation reopens the file. On first sight or replacement it checks
-lookup-self for the exact policy and bounded period, calls renew-self, then
-issues a new installation lease. Renewal every ten minutes preserves the same
-Vault token. The hour period is capped by explicit max TTL (default 24h).
-A stolen token can be kept alive until that cap. Replace before the final
-hour and before the nightly suspension if the cap falls overnight. Revoke
-the old accessor separately. Changing a file does not revoke a credential.
+Native renewal alone may be too late for nightly sleep. The existing loop
+also posts renew-self via the socket every ten minutes, decoding only the
+lease lifetime. It checks wall time every five seconds when idle. Retrying
+a failure waits 15 seconds, with a two-minute pause after three errors.
+A 403 cannot trigger login here. Restore the proxy with a fresh bootstrap.
+The 1h period is bounded by explicit max TTL (24h proposed). A stolen
+renewable token can last until that deadline. The proxy exits on auth
+failure, avoiding retries with a spent SecretID. No automatic re-bootstrap.
 
-For a 23:45–00:15 sleep the next wall-clock poll checks overdue work within
-about five seconds after resume when idle. Requests have 15s timeouts.
-Refresh GitHub when 40 minutes remain (about every 20 minutes) to bridge
-the sleep. An overlong pause or outage can still interrupt collection.
-Transient errors retry at 15s intervals, then pause two minutes after three
-failures. A local expiry or Vault 403 stops calls with that generation until
-replacement. Installation leases already granted remain independently valid.
-On compromise revoke them separately. No fresh bootstrap without an external
-trusted identity, including after reboot or loss of tmpfs.
+Refresh GitHub with 40 minutes remaining to bridge a 30–35 minute sleep.
+Consumers must check expiry independently. Long outages, missed renewals
+or a hard cap during sleep can still interrupt collection. Verify the
+remaining cap before sleep and schedule manual replacement well ahead.
+File replacement and Vault revocation do not cancel outstanding GitHub grants.
 
 ## Ephemeral profile
 
-The separate transit command retains the original github-transit-<profile>
+Set VAULT_ADDR to the trusted HTTPS origin. The separate transit command retains the original github-transit-<profile>
 role_id and secret_id file flow. Its Vault token authorizes one signature
 for at most 120s. Stop that loop after the job or supply a fresh SecretID
 before each issuance. Never mix credential directories or role families.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,30 +16,20 @@ import (
 
 func TestServiceLifecycle(t *testing.T) {
 	now := time.Unix(1900000000, 0).UTC()
-	s := issuer{service: true, role: collector, repos: []string{"test"}, transit: &identity{AppID: "1", InstallationID: "2"}, credentials: t.TempDir(), dir: t.TempDir(), github: "https://github.invalid", vault: "https://vault.invalid"}
-	replace := func(token string) {
-		tmp := filepath.Join(s.credentials, "new")
-		if os.WriteFile(tmp, []byte(token), 0600) != nil || os.Rename(tmp, filepath.Join(s.credentials, "vault_token")) != nil {
-			t.Fatal("atomic replacement")
-		}
-	}
-	expected := "first"
-	replace(expected)
+	s := issuer{service: true, role: collector, repos: []string{"test"}, transit: &identity{AppID: "1", InstallationID: "2"}, credentials: t.TempDir(), dir: t.TempDir(), github: "https://github.invalid", vault: proxyOrigin}
 	renew, issued, calls := 0, 0, 0
 	status := 200
 	s.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		calls++
 		var body any
-		if r.URL.Host == "vault.invalid" && r.Header.Get("X-Vault-Token") != expected {
+		if _, present := r.Header["X-Vault-Token"]; present {
 			t.Fatal("stale credential")
 		}
 		if status == 200 {
 			switch r.URL.Path {
-			case "/v1/auth/token/lookup-self":
-				body = map[string]any{"data": map[string]any{"policies": []string{"github-service-metrics-collector"}, "renewable": true, "ttl": 3599, "num_uses": 0, "explicit_max_ttl": 86400, "period": 3600}}
 			case "/v1/auth/token/renew-self":
 				renew++
-				body = map[string]any{"auth": map[string]any{"client_token": expected, "lease_duration": 3600}}
+				body = map[string]any{"auth": map[string]any{"lease_duration": 3600}}
 			case "/v1/transit/sign/github-metrics-collector/sha2-256":
 				body = map[string]any{"data": map[string]string{"signature": "vault:v1:" + base64.StdEncoding.EncodeToString(make([]byte, 256))}}
 			case "/app/installations/2/access_tokens":
@@ -52,6 +43,7 @@ func TestServiceLifecycle(t *testing.T) {
 		b, _ := json.Marshal(body)
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 	})}
+	s.proxy = s.client
 	var v session
 	step := func(d time.Duration, want error) {
 		now = now.Add(d)
@@ -75,29 +67,22 @@ func TestServiceLifecycle(t *testing.T) {
 	status = 403
 	step(10*time.Minute, denied)
 	before := calls
-	step(time.Minute, nil)
-	if calls != before {
-		t.Fatal("retried denied token")
-	}
-	expected = "second"
-	replace(expected)
-	status = 200
 	step(5*time.Second, nil)
-	if renew != 4 || issued != 3 {
-		t.Fatal("replacement ignored")
+	if calls != before {
+		t.Fatal("retried too soon")
+	}
+	status = 200
+	step(10*time.Second, nil)
+	step(10*time.Minute, nil)
+	if renew != 5 || issued != 3 {
+		t.Fatal("recovery failed")
 	}
 	b, _ := os.ReadFile(filepath.Join(s.dir, "installation.json"))
 	var l lease
 	if json.Unmarshal(b, &l) != nil || l.Token != "3" {
 		t.Fatal("old installation token")
 	}
-	before = calls
-	step(61*time.Minute, denied)
-	if calls != before {
-		t.Fatal("expired token used")
-	}
-	expected = "third"
-	replace(expected)
+	now = now.Add(61 * time.Minute)
 	status = 503
 	before = calls
 	for i := 0; i < 20; i++ {
@@ -106,5 +91,27 @@ func TestServiceLifecycle(t *testing.T) {
 	}
 	if calls-before != 3 {
 		t.Fatal("unbounded retry")
+	}
+}
+
+func TestSocketTransport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vault.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/auth/token/renew-self" || len(r.Header.Values("X-Vault-Token")) != 0 || r.Header.Get("Authorization") != "" {
+			t.Error("wrong proxy request")
+		}
+		io.WriteString(w, `{"auth":{"lease_duration":3600}}`)
+	})}
+	defer srv.Close()
+	go srv.Serve(ln)
+	now := time.Now()
+	v := session{issueAt: now.Add(time.Hour)}
+	s := issuer{service: true, proxy: socketClient(path)}
+	if v.step(s, now) != nil || !v.renewAt.Equal(now.Add(10*time.Minute)) {
+		t.Fatal("renew failed")
 	}
 }
