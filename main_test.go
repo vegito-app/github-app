@@ -80,6 +80,17 @@ func TestIssue(t *testing.T) {
 					t.Error("JWT crossed boundary")
 				}
 				switch r.Method + " " + r.URL.Path {
+				case "GET /identity":
+					if r.Header.Get("Metadata-Flavor") != "Google" || r.URL.Query().Get("audience") != "https://vault.vegito.app/github-cloud-run/"+role {
+						t.Error("wrong audience")
+					}
+					io.WriteString(w, "fake-id")
+				case "POST /v1/auth/github-cloud-run/login":
+					var login map[string]string
+					if json.NewDecoder(r.Body).Decode(&login) != nil || login["jwt"] != "fake-id" || login["role"] != role {
+						t.Error("wrong JWT login")
+					}
+					io.WriteString(w, `{"auth":{"client_token":"fake-vault"}}`)
 				case "POST /v1/auth/approle/login":
 					var in map[string]string
 					if json.NewDecoder(r.Body).Decode(&in) != nil || in["secret_id"] != "mock-secret_id" || in["role_id"] != "mock-role_id" {
@@ -130,6 +141,27 @@ func TestIssue(t *testing.T) {
 			l, err := s.issue(now)
 			if err != nil || l.Token != "fake-installation" || !l.Expires.Equal(now.Add(time.Hour)) {
 				t.Fatal("issue failed", err)
+			}
+			if len(s.repos) > 0 {
+				cloud := s
+				cloud.clock = func() time.Time { return now }
+				cloud.metadata = api.URL + "/identity"
+				cloud.credentials = ""
+				for _, path := range []string{"/token", "/token?role=other", "/other"} {
+					w := httptest.NewRecorder()
+					cloud.ServeHTTP(w, httptest.NewRequest("POST", path, nil))
+					if w.Header().Get("Cache-Control") != "no-store" {
+						t.Fatal("cacheable")
+					}
+					if path == "/token" {
+						var got lease
+						if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Role != role || got.Token != "fake-installation" {
+							t.Fatal("HTTP issuance")
+						}
+					} else if w.Code != 400 || w.Body.Len() != 0 {
+						t.Fatal("accepted overrides")
+					}
+				}
 			}
 			// Exercise a scheduled renewal without waiting or contacting GitHub.
 			events := 0
@@ -277,6 +309,27 @@ func TestGitProtocol(t *testing.T) {
 			}
 		} else if err == nil || len(out) > 0 {
 			t.Fatal("Git accepted another host")
+		}
+	}
+}
+
+func TestHTTPRefusal(t *testing.T) {
+	if serve([]string{collector}) == nil || serve([]string{developer, "other"}) == nil {
+		t.Fatal("unscoped service")
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "private upstream diagnostic", 403)
+	}))
+	defer api.Close()
+	s := issuer{role: collector, repos: []string{"example"}, clock: time.Now, metadata: api.URL, client: api.Client()}
+	for _, tc := range []struct {
+		method, body string
+		status       int
+	}{{"POST", "", 502}, {"POST", "override", 400}, {"GET", "", 400}} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(tc.method, "/token", strings.NewReader(tc.body)))
+		if w.Code != tc.status || w.Body.Len() != 0 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("unsafe failure")
 		}
 	}
 }

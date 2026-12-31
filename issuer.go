@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -70,6 +71,9 @@ func sign(id identity, now time.Time) (string, error) {
 }
 
 type issuer struct {
+	clock                                 func() time.Time
+	ctx                                   context.Context
+	metadata                              string
 	vault, github, role, credentials, dir string
 	repos                                 []string
 	client                                *http.Client
@@ -86,7 +90,11 @@ func (s issuer) request(endpoint, header, value string, body, out any) error {
 		}
 		data = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, endpoint, data)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, data)
 	if err != nil {
 		return err
 	}
@@ -146,20 +154,30 @@ func (s issuer) issue(now time.Time) (lease, error) {
 	if err != nil {
 		return lease{}, err
 	}
+	endpoint := "/v1/auth/approle/login"
 	login := map[string]string{}
-	for _, name := range []string{"role_id", "secret_id"} {
-		b, err := privateFile(filepath.Join(s.credentials, name))
-		if err != nil || len(bytes.TrimSpace(b)) == 0 {
-			return lease{}, errors.New("AppRole credentials unavailable")
+	if s.metadata != "" {
+		token, err := s.googleIdentity()
+		if err != nil {
+			return lease{}, err
 		}
-		login[name] = strings.TrimSpace(string(b))
+		endpoint = "/v1/auth/github-cloud-run/login"
+		login = map[string]string{"role": s.role, "jwt": token}
+	} else {
+		for _, name := range []string{"role_id", "secret_id"} {
+			b, err := privateFile(filepath.Join(s.credentials, name))
+			if err != nil || len(bytes.TrimSpace(b)) == 0 {
+				return lease{}, errors.New("AppRole credentials unavailable")
+			}
+			login[name] = strings.TrimSpace(string(b))
+		}
 	}
 	var auth struct {
 		Auth struct {
 			Token string `json:"client_token"`
 		}
 	}
-	if s.request(s.vault+"/v1/auth/approle/login", "", "", login, &auth) != nil || auth.Auth.Token == "" {
+	if s.request(s.vault+endpoint, "", "", login, &auth) != nil || auth.Auth.Token == "" {
 		return lease{}, errors.New("Vault login failed")
 	}
 	var kv struct{ Data struct{ Data identity } }

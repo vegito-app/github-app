@@ -110,6 +110,8 @@ func gh(args []string, path, bin string) error {
 func run(args []string) error {
 	if len(args) >= 1 {
 		switch args[0] {
+		case "serve":
+			return serve(args[1:])
 		case "issue":
 			if len(args) >= 4 {
 				s := issuer{role: args[1], credentials: args[2], dir: args[3], repos: args[4:], vault: os.Getenv("VAULT_ADDR"), github: "https://api.github.com",
