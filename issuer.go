@@ -69,6 +69,7 @@ func sign(id identity, now time.Time) (string, error) {
 }
 
 type issuer struct {
+	proxy                                 *http.Client
 	service                               bool
 	lastSecret                            *[32]byte
 	transit                               *identity
@@ -92,11 +93,14 @@ func (s issuer) request(endpoint, header, value string, body, out any) error {
 	if err != nil {
 		return err
 	}
-	if header != "" {
+	client := s.client
+	if s.service && strings.HasPrefix(endpoint, proxyOrigin+"/") {
+		client = s.proxy
+	} else if header != "" {
 		req.Header.Set(header, value)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -274,14 +278,16 @@ func separateDirs(a, b string) bool {
 }
 
 func (s issuer) run() error {
-	u, err := url.Parse(s.vault)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("expected Vault HTTPS origin")
+	if !s.service {
+		u, err := url.Parse(s.vault)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("expected Vault HTTPS origin")
+		}
 	}
 	if _, err := s.permissions(); err != nil {
 		return err
 	}
-	if !privateRAM(s.dir) || !privateRAM(s.credentials) || !separateDirs(s.dir, s.credentials) {
+	if !privateRAM(s.dir) || (!s.service && !privateRAM(s.credentials)) || !separateDirs(s.dir, s.credentials) {
 		return errors.New("use separate private tmpfs directories")
 	}
 	if s.transit != nil {
@@ -290,6 +296,11 @@ func (s issuer) run() error {
 		}
 	}
 	if s.service {
+		if os.Getenv("VAULT_TOKEN") != "" || !filepath.IsAbs(s.credentials) {
+			return errors.New("service requires a dedicated absolute proxy socket directory without VAULT_TOKEN")
+		}
+		s.vault = proxyOrigin
+		s.proxy = socketClient(filepath.Join(s.credentials, "vault.sock"))
 		return s.runService()
 	}
 	return s.renew(time.Now, time.Sleep)
