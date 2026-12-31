@@ -1,0 +1,10 @@
+/github-app
+*.test
+coverage.out
+.env
+.env.*
+*.pem
+*.key
+role_id
+secret_id
+installation.json
