@@ -58,9 +58,8 @@ func sign(id identity, now time.Time) (string, error) {
 	if key.N.BitLen() < 2048 {
 		return "", errors.New("RSA key too short")
 	}
-	claims, _ := json.Marshal(map[string]any{"iss": id.AppID, "iat": now.Unix() - 60, "exp": now.Unix() + 540})
 	encode := base64.RawURLEncoding.EncodeToString
-	input := encode([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + encode(claims)
+	input := jwtInput(id.AppID, now, 540)
 	digest := sha256.Sum256([]byte(input))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
 	if err != nil {
@@ -70,6 +69,8 @@ func sign(id identity, now time.Time) (string, error) {
 }
 
 type issuer struct {
+	lastSecret                            *[32]byte
+	transit                               *identity
 	vault, github, role, credentials, dir string
 	repos                                 []string
 	client                                *http.Client
@@ -154,6 +155,13 @@ func (s issuer) issue(now time.Time) (lease, error) {
 		}
 		login[name] = strings.TrimSpace(string(b))
 	}
+	if s.lastSecret != nil {
+		sum := sha256.Sum256([]byte(login["secret_id"]))
+		if sum == *s.lastSecret {
+			return lease{}, errors.New("fresh SecretID required")
+		}
+		*s.lastSecret = sum
+	}
 	var auth struct {
 		Auth struct {
 			Token string `json:"client_token"`
@@ -162,17 +170,25 @@ func (s issuer) issue(now time.Time) (lease, error) {
 	if s.request(s.vault+"/v1/auth/approle/login", "", "", login, &auth) != nil || auth.Auth.Token == "" {
 		return lease{}, errors.New("Vault login failed")
 	}
-	var kv struct{ Data struct{ Data identity } }
-	if s.request(s.vault+"/v1/secret/data/lab/github-apps/"+s.role, "X-Vault-Token", auth.Auth.Token, nil, &kv) != nil {
-		return lease{}, errors.New("Vault read failed")
-	}
-	id := kv.Data.Data
-	for _, n := range []string{id.AppID, id.InstallationID} {
-		if v, e := strconv.ParseUint(n, 10, 64); e != nil || v == 0 {
-			return lease{}, errors.New("invalid App identifiers")
+	var id identity
+	if s.transit != nil {
+		id = *s.transit
+	} else {
+		var kv struct{ Data struct{ Data identity } }
+		if s.request(s.vault+"/v1/secret/data/lab/github-apps/"+s.role, "X-Vault-Token", auth.Auth.Token, nil, &kv) != nil {
+			return lease{}, errors.New("Vault read failed")
 		}
+		id = kv.Data.Data
 	}
-	jwt, err := sign(id, now)
+	if !validIDs(id) {
+		return lease{}, errors.New("invalid App identifiers")
+	}
+	var jwt string
+	if s.transit != nil {
+		jwt, err = s.transitSign(auth.Auth.Token, now)
+	} else {
+		jwt, err = sign(id, now)
+	}
 	if err != nil {
 		return lease{}, errors.New("App signing failed")
 	}
@@ -255,13 +271,24 @@ func (s issuer) run() error {
 	if !privateRAM(s.dir) || !privateRAM(s.credentials) || !separateDirs(s.dir, s.credentials) {
 		return errors.New("use separate private tmpfs directories")
 	}
+	if s.transit != nil {
+		if !validIDs(*s.transit) || len(s.repos) == 0 {
+			return errors.New("expected numeric IDs and explicit repositories")
+		}
+	}
 	return s.renew(time.Now, time.Sleep)
 }
 
 func (s issuer) renew(now func() time.Time, sleep func(time.Duration)) error {
+	if s.transit != nil {
+		s.lastSecret = new([32]byte)
+	}
 	for {
 		l, err := s.issue(now())
 		if err != nil {
+			if s.transit != nil {
+				s.removeExpired(now())
+			}
 			fmt.Fprintln(os.Stderr, err)
 			sleep(time.Minute)
 			continue
@@ -270,5 +297,53 @@ func (s issuer) renew(now func() time.Time, sleep func(time.Duration)) error {
 			return errors.New("cannot publish lease")
 		}
 		sleep(l.Expires.Add(-early).Sub(now()))
+	}
+}
+
+func validIDs(id identity) bool {
+	for _, n := range []string{id.AppID, id.InstallationID} {
+		if v, e := strconv.ParseUint(n, 10, 64); e != nil || v == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func jwtInput(app string, now time.Time, lifetime int64) string {
+	claims, _ := json.Marshal(map[string]any{"iss": app, "iat": now.Unix() - 60, "exp": now.Unix() + lifetime})
+	encode := base64.RawURLEncoding.EncodeToString
+	input := encode([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + encode(claims)
+
+	return input
+}
+
+var transitVersion = regexp.MustCompile(`^v[1-9][0-9]*$`)
+
+func (s issuer) transitSign(token string, now time.Time) (string, error) {
+	input := jwtInput(s.transit.AppID, now, 120)
+	body := map[string]string{"input": base64.StdEncoding.EncodeToString([]byte(input)), "signature_algorithm": "pkcs1v15"}
+	var out struct{ Data struct{ Signature string } }
+	refused := errors.New("Transit signing failed")
+	if s.request(s.vault+"/v1/transit/sign/github-"+s.role+"/sha2-256", "X-Vault-Token", token, body, &out) != nil {
+		return "", refused
+	}
+	parts := strings.Split(out.Data.Signature, ":")
+	if len(parts) != 3 || parts[0] != "vault" || !transitVersion.MatchString(parts[1]) {
+		return "", refused
+	}
+	sig, err := base64.StdEncoding.Strict().DecodeString(parts[2])
+	if err != nil || (len(sig) != 256 && len(sig) != 384 && len(sig) != 512) {
+		return "", refused
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// Consumers must independently check expiry, including while the issuer is down.
+func (s issuer) removeExpired(now time.Time) {
+	path := filepath.Join(s.dir, "installation.json")
+	var l lease
+	b, err := privateFile(path)
+	if err != nil || json.Unmarshal(b, &l) != nil || l.Role != s.role || !valid(l, now) {
+		_ = os.Remove(path)
 	}
 }
