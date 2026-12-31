@@ -110,10 +110,13 @@ func gh(args []string, path, bin string) error {
 func run(args []string) error {
 	if len(args) >= 1 {
 		switch args[0] {
-		case "issue":
+		case "issue", "transit":
 			if len(args) >= 4 {
 				s := issuer{role: args[1], credentials: args[2], dir: args[3], repos: args[4:], vault: os.Getenv("VAULT_ADDR"), github: "https://api.github.com",
 					client: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+				if args[0] == "transit" {
+					s.transit = &identity{AppID: os.Getenv("GITHUB_APP_ID"), InstallationID: os.Getenv("GITHUB_INSTALLATION_ID")}
+				}
 				return s.run()
 			}
 		case "credential":
@@ -127,7 +130,7 @@ func run(args []string) error {
 			return gh(args[1:], tokenPath, "/usr/bin/gh")
 		}
 	}
-	return errors.New("usage: nestor-github issue ROLE INPUT_DIR OUTPUT_DIR [REPO...] | credential get/store/erase | gh pr/run ...")
+	return errors.New("usage: nestor-github issue|transit ROLE INPUT_DIR OUTPUT_DIR [REPO...] | credential get/store/erase | gh pr/run ...")
 }
 
 func main() {
