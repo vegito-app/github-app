@@ -69,6 +69,7 @@ func sign(id identity, now time.Time) (string, error) {
 }
 
 type issuer struct {
+	service                               bool
 	lastSecret                            *[32]byte
 	transit                               *identity
 	vault, github, role, credentials, dir string
@@ -100,6 +101,9 @@ func (s issuer) request(endpoint, header, value string, body, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 403 && header == "X-Vault-Token" {
+		return denied
+	}
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
 		return errors.New("request refused")
 	}
@@ -139,12 +143,7 @@ func (s issuer) permissions() (map[string]string, error) {
 }
 
 func (s issuer) issue(now time.Time) (lease, error) {
-	var result struct {
-		lease
-		Permissions map[string]string `json:"permissions"`
-	}
-	p, err := s.permissions()
-	if err != nil {
+	if _, err := s.permissions(); err != nil {
 		return lease{}, err
 	}
 	login := map[string]string{}
@@ -170,12 +169,23 @@ func (s issuer) issue(now time.Time) (lease, error) {
 	if s.request(s.vault+"/v1/auth/approle/login", "", "", login, &auth) != nil || auth.Auth.Token == "" {
 		return lease{}, errors.New("Vault login failed")
 	}
+	return s.exchange(now, auth.Auth.Token)
+}
+func (s issuer) exchange(now time.Time, token string) (lease, error) {
+	var result struct {
+		lease
+		Permissions map[string]string `json:"permissions"`
+	}
+	p, err := s.permissions()
+	if err != nil {
+		return lease{}, err
+	}
 	var id identity
 	if s.transit != nil {
 		id = *s.transit
 	} else {
 		var kv struct{ Data struct{ Data identity } }
-		if s.request(s.vault+"/v1/secret/data/lab/github-apps/"+s.role, "X-Vault-Token", auth.Auth.Token, nil, &kv) != nil {
+		if s.request(s.vault+"/v1/secret/data/lab/github-apps/"+s.role, "X-Vault-Token", token, nil, &kv) != nil {
 			return lease{}, errors.New("Vault read failed")
 		}
 		id = kv.Data.Data
@@ -185,11 +195,14 @@ func (s issuer) issue(now time.Time) (lease, error) {
 	}
 	var jwt string
 	if s.transit != nil {
-		jwt, err = s.transitSign(auth.Auth.Token, now)
+		jwt, err = s.transitSign(token, now)
 	} else {
 		jwt, err = sign(id, now)
 	}
 	if err != nil {
+		if errors.Is(err, denied) {
+			return lease{}, denied
+		}
 		return lease{}, errors.New("App signing failed")
 	}
 	body := map[string]any{"permissions": p}
@@ -276,6 +289,9 @@ func (s issuer) run() error {
 			return errors.New("expected numeric IDs and explicit repositories")
 		}
 	}
+	if s.service {
+		return s.runService()
+	}
 	return s.renew(time.Now, time.Sleep)
 }
 
@@ -324,7 +340,10 @@ func (s issuer) transitSign(token string, now time.Time) (string, error) {
 	body := map[string]string{"input": base64.StdEncoding.EncodeToString([]byte(input)), "signature_algorithm": "pkcs1v15"}
 	var out struct{ Data struct{ Signature string } }
 	refused := errors.New("Transit signing failed")
-	if s.request(s.vault+"/v1/transit/sign/github-"+s.role+"/sha2-256", "X-Vault-Token", token, body, &out) != nil {
+	if err := s.request(s.vault+"/v1/transit/sign/github-"+s.role+"/sha2-256", "X-Vault-Token", token, body, &out); err != nil {
+		if errors.Is(err, denied) {
+			return "", denied
+		}
 		return "", refused
 	}
 	parts := strings.Split(out.Data.Signature, ":")
